@@ -20,21 +20,22 @@ Cable and broadcast TV simulator intended to provide an authentic experience of 
    ```bash
    ./install.sh
    ```
+   *This will automatically install system dependencies (ffmpeg, python3-tk, mpv) and Python packages.*
 3. **Add your own content:**
    - Place video files in the appropriate folders (see `catalog/` and `confs/examples/`).
 4. **Configure your stations:**
    - Copy an example config from `confs/examples` to `confs/` and edit as needed.
 5. **Build catalogs and schedules:**
    ```bash
-   python3 station_42.py --rebuild_catalog --schedule
+   ./env/bin/python station_42.py --rebuild_catalog --schedule
    ```
 6. **Start the player:**
    ```bash
-   python3 field_player.py
+   ./field_player.py
    ```
 7. **(Optional) Start the web server:**
    ```bash
-   python3 station_42.py --server
+   ./env/bin/python station_42.py --server
    ```
 
 For a full guide, see the [FieldStation42 Guide](https://github.com/shane-mason/FieldStation42/wiki).
@@ -161,5 +162,3 @@ This is a fairly new project and in active development - installation requires s
 * Basic Linux command line usage
 * Reading and editing JSON configuration files
 * Movie file conversion and organizing in folders
-
-

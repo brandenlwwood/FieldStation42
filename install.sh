@@ -2,6 +2,11 @@
 
 echo Installing Fieldstation 42
 
+echo Installing system dependencies...
+echo This will install: ffmpeg, python3-tk, mpv
+sudo apt update
+sudo apt install -y ffmpeg python3-tk mpv
+
 echo Finding python installation...
 python=python3
 
