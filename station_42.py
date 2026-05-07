@@ -3,6 +3,9 @@ import sys
 import argparse
 import datetime
 from rich.console import Console
+from rich.logging import RichHandler
+from rich.panel import Panel
+from rich import style
 
 from fs42.catalog import ShowCatalog
 from fs42.station_manager import StationManager
@@ -10,21 +13,20 @@ from fs42.liquid_manager import LiquidManager
 from fs42.liquid_schedule import LiquidSchedule
 from fs42.fluid_builder import FluidBuilder
 from fs42.sequence_api import SequenceAPI
-from fs42.liquid_api import LiquidAPI
 from fs42.fs42_server.fs42_server import mount_fs42_api
 
 FF_USE_FLUID_FILE_CACHE = True
 
-logging.basicConfig(format="%(levelname)s:%(name)s:%(message)s", level=logging.INFO)
+logging.basicConfig(format="[%(name)s] %(message)s", level=logging.INFO, handlers=[RichHandler()])
 
 
 class Station42:
-    def __init__(self, config, rebuild_catalog=False, force=False):
+    def __init__(self, config, rebuild_catalog=False, force=False, skip_chapter_scan=False):
         # station configuration
         self.config = config
         self._l = logging.getLogger(self.config["network_name"])
         self.catalog: ShowCatalog = ShowCatalog(
-            self.config, rebuild_catalog=rebuild_catalog, force=force
+            self.config, rebuild_catalog=rebuild_catalog, force=force, skip_chapter_scan=skip_chapter_scan
         )
         self.get_text_listing = self.catalog.get_text_listing
         self.check_catalog = self.catalog.check_catalog
@@ -96,10 +98,15 @@ def build_parser():
         help="Scan for points break insertion point in media files in the provided directory. (VERY experimental)",
     )
     parser.add_argument(
+        "-t",
+        "--chapter_detect_dir",
+        help="Scan for chapter markers in media files in the provided directory.",
+    )
+    parser.add_argument(
         "-w",
         "--add_week",
         nargs="*",
-        help="Add one week to the specifided stations, or all stations if none are specified.",
+        help="Add one week to the specified stations, or all stations if none are specified.",
     )
     parser.add_argument(
         "-m",
@@ -134,7 +141,22 @@ def build_parser():
         "-f",
         "--force",
         action="store_true",
-        help="With -r or -x will force deletion of schedules and catalogs if they are failing. Wont reset sequences, file cache or breakpoints",
+        help="With -r or -x will force deletion of schedules and catalogs if they are failing. Won't reset sequences, file cache or breakpoints",
+    )
+    parser.add_argument(
+        "--skip_chapter_scan",
+        action="store_true",
+        help="Skip automatic chapter scanning during catalog rebuild",
+    )
+    parser.add_argument(
+        "--reset_chapters",
+        action="store_true",
+        help="Clear all cached chapter markers from the database",
+    )
+    parser.add_argument(
+        "--reset_breaks",
+        action="store_true",
+        help="Clear all cached break points from the database",
     )
     parser.add_argument(
         "-v",
@@ -147,6 +169,14 @@ def build_parser():
         action="store_true",
         help="Run the FieldStation42 web API server after other actions.",
     )
+
+    parser.add_argument(
+        "--limit_memory",
+        nargs=1,
+        type=float,
+        help="Enter a number 0.1 and 1.0 to limit the memory usage of a command."
+    )
+
     return parser
 
 
@@ -172,22 +202,22 @@ def main():
 
     def delete_schedules(_rebuild_list):
         nonlocal success_messages, failure_messages, _l
-        _l.info("Starting schedule rebuild.")
+        _l.info("Starting schedule reset.")
         for station in _rebuild_list:
             if station["_has_schedule"]:
-                _l.info(f"Rebuilding schedule for {station['network_name']}")
+                _l.info(f"Resetting schedule for {station['network_name']}")
                 try:
                     LiquidManager().reset_schedule(station, args.force)
                     success_messages.append(
-                        f"Successfully rebuilt schedule for {station['network_name']}"
+                        f"Successfully reset schedule for {station['network_name']}"
                     )
                 except Exception as e:
                     console.print(
-                        f"[red]Error rebuilding schedule for {station['network_name']}: {e}[/red]"
+                        f"[red]Error resetting schedule for {station['network_name']}: {e}[/red]"
                     )
                     _l.exception(e)
                     failure_messages.append(
-                        f"Failed to rebuild schedule for {station['network_name']} - check logs."
+                        f"Failed to reset schedule for {station['network_name']} - check logs."
                     )
 
     def rebuild_catalogs(_rebuild_list):
@@ -197,7 +227,8 @@ def main():
             if station["_has_catalog"]:
                 _l.info(f"Rebuilding catalog for {station['network_name']}")
                 try:
-                    Station42(station, True, args.force)
+                    # Chapter scanning is now opt-out via --skip_chapter_scan flag
+                    Station42(station, True, args.force, args.skip_chapter_scan)
                     success_messages.append(
                         f"Successfully rebuilt catalog for {station['network_name']}"
                     )
@@ -210,12 +241,11 @@ def main():
                         f"Failed to rebuild catalog for {station['network_name']} - check logs."
                     )
 
-
     execution_start_time = datetime.datetime.now()
     parser = build_parser()
     args = parser.parse_args()
 
-    if args.graphical_interface or len(sys.argv) <= 1:
+    if args.graphical_interface:
         try:
             from fs42.ux.ux import StationApp
         except ModuleNotFoundError:
@@ -228,7 +258,8 @@ def main():
         sys.exit()
 
     if args.verbose:
-        _l.setLevel(logging.DEBUG)
+        logging.getLogger().setLevel(logging.DEBUG)
+        _l.debug("Level set to debug.")
         success_messages.append("I enabled verbose logging")
 
     if args.logfile:
@@ -238,8 +269,65 @@ def main():
         _l.addHandler(fh)
         success_messages.append(f"I setup logging to file: {args.logfile}")
 
+    if args.limit_memory:
+
+        import resource
+
+        def get_memory():
+            with open('/proc/meminfo', 'r') as mem:
+                free_memory = 0
+                for i in mem:
+                    sline = i.split()
+                    if str(sline[0]) in ('MemFree:', 'Buffers:', 'Cached:'):
+                        free_memory += int(sline[1])
+            return free_memory  # KiB
+
+
+        def memory_limit(percent):
+            """Limit max memory usage to half."""
+            soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+            # Convert KiB to bytes, and divide in two to half
+            resource.setrlimit(resource.RLIMIT_AS, (int(get_memory() * 1024 / (1/percent)), hard))
+            _l.info("Reducing available memory usage.")
+
+
+        memory_percent = args.limit_memory[0]
+        if memory_percent > 1:
+            memory_percent = 1
+            _l.info("Memory percent too high. Using full memory.")
+        elif memory_percent < 0.1:
+            memory_percent = 0.1
+            _l.info("Memory percent too low. Setting to 10%.")
+        memory_limit(memory_percent)
+
+    if args.reset_chapters:
+        import sqlite3
+        _l.info("Clearing all cached chapter markers from database")
+        fluid = FluidBuilder()
+        with sqlite3.connect(fluid.db_path) as connection:
+            cursor = connection.cursor()
+            cursor.execute("DELETE FROM chapter_points")
+            connection.commit()
+            cursor.close()
+        success_messages.append("Cleared all cached chapter markers")
+        print_outcome(success_messages, failure_messages, console)
+        return
+
+    if args.reset_breaks:
+        import sqlite3
+        _l.info("Clearing all cached break points from database")
+        fluid = FluidBuilder()
+        with sqlite3.connect(fluid.db_path) as connection:
+            cursor = connection.cursor()
+            cursor.execute("DELETE FROM break_points")
+            connection.commit()
+            cursor.close()
+        success_messages.append("Cleared all cached break points")
+        print_outcome(success_messages, failure_messages, console)
+        return
+
     if args.schedule:
-        _l.info("Printing shedule summary.")
+        _l.info("Printing schedule summary.")
         print(LiquidManager().get_summary())
         success_messages.append("I printed the schedule summary")
         print_outcome(success_messages, failure_messages, console)
@@ -408,6 +496,11 @@ def main():
         FluidBuilder().scan_breaks(args.break_detect_dir)
         success_messages.append("I scanned for break detection points")
 
+    if args.chapter_detect_dir is not None:
+        _l.info("Scanning for chapter markers in media files...")
+        FluidBuilder().scan_chapters(args.chapter_detect_dir)
+        success_messages.append("I scanned for chapter markers")
+
     if args.add_day is not None:
         _to_add_to = []
         try:
@@ -495,11 +588,18 @@ def main():
                         f"Failed to add a month to {station['network_name']} - check logs."
                     )
 
-    if args.server:
+    print_outcome(success_messages, failure_messages, console)
+
+    if args.server or len(sys.argv) <= 1:
+        info = "\nFS42 web server is running on this machine. You can log into the web gui at http://localhost:4242 to manage catalogs and schedules\n"
+        print()
+        console.print(Panel.fit(info, title="FieldStation42", subtitle="It's Up To You.", border_style=style.Style(color="blue")))
+        print()
         mount_fs42_api()
+        
         return
 
-    print_outcome(success_messages, failure_messages, console)
+    
 
 
 if __name__ == "__main__":

@@ -11,6 +11,13 @@ class SequenceAPI:
         return {"station_name": station_config["network_name"], "sequence_name": sequence_name, "tag_path": tag_path}
 
     @staticmethod
+    def get_sequences_for_station(station_config):
+        _l = logging.getLogger("SEQUENCE")
+        sio = SequenceIO()
+        slist = sio.get_all_sequences_for_station(station_config['network_name'])
+        return slist
+
+    @staticmethod
     def get_sequence(station_config, sequence_name, tag_path) -> NamedSequence:
         _l = logging.getLogger("SEQUENCE")
         sio = SequenceIO()
@@ -33,11 +40,15 @@ class SequenceAPI:
             _l.error(f"Sequence {sequence_name} for {station_config['network_name']} not found.")
             return None
 
-        if seq.current_index < seq.start_index or seq.current_index >= seq.end_index:
-            _l.debug(
-                f"Current index {seq.current_index} is out of bounds for sequence {sequence_name}. Resetting to start {seq.start_index} - {seq.end_index}."
-            )
+        # Handle first run - if current_index is 0 and less than start_index, start at start_index
+        if seq.current_index == 0 and seq.start_index > 0:
             seq.current_index = seq.start_index
+        # Handle end of sequence - reset to 0 to loop back to beginning
+        elif seq.current_index >= seq.end_index:
+            _l.debug(
+                f"Current index {seq.current_index} reached end of sequence {sequence_name}. Looping back to 0."
+            )
+            seq.current_index = 0
 
         next_entry = seq.episodes[seq.current_index]
         seq.current_index += 1
@@ -49,21 +60,21 @@ class SequenceAPI:
     def reset_by_episode_path(station_config, sequence_name, tag_path, episode_path):
         _l = logging.getLogger("SEQUENCE")
         sio = SequenceIO()
-        seq = sio.get_sequence(station_config["network_name"], sequence_name, tag_path)
 
-        if not seq:
-            _l.error(f"Sequence {sequence_name} for {station_config['network_name']} not found.")
+        # Use the optimized database query instead of loading the entire sequence
+        success = sio.update_sequence_index_by_path(
+            station_config["network_name"],
+            sequence_name,
+            tag_path,
+            episode_path
+        )
+
+        if success:
+            _l.info(f"Reset sequence {sequence_name} to episode {episode_path}.")
+            return True
+        else:
+            _l.error(f"Episode path {episode_path} not found in sequence {sequence_name}.")
             return False
-
-        for index, entry in enumerate(seq.episodes):
-            if entry.fpath == episode_path:
-                seq.current_index = index
-                sio.update_current_index(station_config["network_name"], sequence_name, tag_path, seq.current_index)
-                _l.info(f"Reset sequence {sequence_name} to episode {episode_path} at index {index}.")
-                return True
-
-        _l.error(f"Episode path {episode_path} not found in sequence {sequence_name}.")
-        return False
 
     @staticmethod
     def delete_sequences(station_config):
@@ -83,17 +94,44 @@ class SequenceAPI:
 
     @staticmethod
     def scan_sequences(station_config):
+        for slot in SequenceAPI._sequence_slots(station_config):
+            SequenceAPI._scan_sequence_slot(station_config, slot)
+
+    @staticmethod
+    def _sequence_slots(station_config):
+        # first, scan normal weekly schedule slots
         for day in DAYS:
             if day in station_config:
                 slots = station_config[day]
-                for k in slots:
-                    if "sequence" in slots[k]:
-                        # the user supplied sequence name
-                        if isinstance(slots[k]["tags"], list):
-                            for tag in slots[k]["tags"]:
-                                SequenceAPI._build_sequence(station_config, tag, slots[k])
-                        else:
-                            SequenceAPI._build_sequence(station_config, slots[k]["tags"], slots[k])
+                if not isinstance(slots, dict):
+                    continue
+
+                for slot in slots.values():
+                    if isinstance(slot, dict):
+                        yield slot
+
+        # now scan date_overrides slots, including override-only sequences
+        date_overrides = station_config.get("date_overrides", {})
+        if isinstance(date_overrides, dict):
+            for override_slots in date_overrides.values():
+                if not isinstance(override_slots, dict):
+                    continue
+
+                for slot in override_slots.values():
+                    if isinstance(slot, dict):
+                        yield slot
+
+    @staticmethod
+    def _scan_sequence_slot(station_config, slot):
+        if "sequence" not in slot or "tags" not in slot:
+            return
+
+        # the user supplied sequence name
+        if isinstance(slot["tags"], list):
+            for tag in slot["tags"]:
+                SequenceAPI._build_sequence(station_config, tag, slot)
+        else:
+            SequenceAPI._build_sequence(station_config, slot["tags"], slot)
 
     @staticmethod
     def _build_sequence(station_config, this_tag, slot):
@@ -113,6 +151,7 @@ class SequenceAPI:
         # check if the sequence already exists
 
         existing = SequenceIO().get_sequence(station_config["network_name"], seq_name, seq_tag)
+        file_list = MediaProcessor._rfind_media(f"{station_config['content_dir']}/{seq_tag}")
 
         if not existing:
             seq_start = 0
@@ -122,7 +161,22 @@ class SequenceAPI:
             if "sequence_end" in slot:
                 seq_end = slot["sequence_end"]
 
-            file_list = MediaProcessor._rfind_media(f"{station_config['content_dir']}/{seq_tag}")
-
             ns = NamedSequence(station_config["network_name"], seq_name, seq_tag, seq_start, seq_end, 0, file_list)
             SequenceIO().put_sequence(station_config["network_name"], ns)
+        else:
+            disk_files = set(str(f) for f in file_list)
+            stored_files = set(entry.fpath for entry in existing.episodes)
+            if disk_files != stored_files:
+                new_on_disk = disk_files - stored_files
+                removed_from_disk = stored_files - disk_files
+                _l.info(f"Content changed for sequence {seq_name}: +{len(new_on_disk)} new, -{len(removed_from_disk)} removed.")
+                current_file = None
+                if existing.current_index < len(existing.episodes):
+                    current_file = existing.episodes[existing.current_index].fpath
+                    _l.debug(f"Sequence {seq_name}: current_index={existing.current_index}, current_file={current_file}")
+                else:
+                    _l.debug(f"Sequence {seq_name}: current_index={existing.current_index} is out of bounds for {len(existing.episodes)} stored episodes")
+                SequenceIO().update_sequence_entries(
+                    station_config["network_name"], seq_name, seq_tag,
+                    list(disk_files), current_file, existing.current_index
+                )

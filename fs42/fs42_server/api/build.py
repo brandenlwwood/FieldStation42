@@ -1,6 +1,7 @@
 import threading
+import traceback
 import uuid
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fs42.station_manager import StationManager
 from fs42.catalog_api import CatalogAPI
 from fs42.liquid_manager import LiquidManager
@@ -16,7 +17,7 @@ add_time_tasks = {}
 add_time_tasks_lock = threading.Lock()
 
 @router.post("/catalog/{network_name}")
-async def rebuild_catalog(network_name: str):
+async def rebuild_catalog(network_name: str, request: Request):
     task_id = str(uuid.uuid4())
     with rebuild_tasks_lock:
         rebuild_tasks[task_id] = {"status": "starting", "log": ""}
@@ -49,10 +50,17 @@ async def rebuild_catalog(network_name: str):
             with rebuild_tasks_lock:
                 rebuild_tasks[task_id]["status"] = "done"
                 rebuild_tasks[task_id]["log"] += "Catalog rebuild complete.\n"
+                rebuild_tasks[task_id]["log"] += "Reloading data and state.\n"
+                command_queue = request.app.state.player_command_queue
+                if command_queue:
+                    command_queue.put({"command": "reload_data"})
+                else:
+                    LiquidManager().reload_schedules()
+            
         except Exception as e:
             with rebuild_tasks_lock:
                 rebuild_tasks[task_id]["status"] = "error"
-                rebuild_tasks[task_id]["log"] += f"Error: {e}\n"
+                rebuild_tasks[task_id]["log"] += f"Error: {e}\n\nDetailed Error Message:\n{traceback.format_exc()}"
 
     thread = threading.Thread(target=rebuild_worker, daemon=True)
     thread.start()
@@ -66,19 +74,25 @@ async def rebuild_catalog_status(task_id: str):
             return {"error": "Task ID not found."}
         return {"status": task["status"], "log": task["log"]}
 
-@router.post("/schedule/add_time/{amount}")
-async def add_time_to_schedule(amount: str):
+@router.post("/schedule/add_time/{amount}/{network_name}")
+async def add_time_to_schedule(amount: str, network_name: str, request: Request):
     task_id = str(uuid.uuid4())
     with add_time_tasks_lock:
         add_time_tasks[task_id] = {"status": "starting", "log": ""}
 
     def add_time_worker():
         try:
-            stations = StationManager().stations
-            for station in stations:
-                with add_time_tasks_lock:
-                    add_time_tasks[task_id]["status"] = "running"
-                    add_time_tasks[task_id]["log"] += f"Adding {amount} to schedule for {station['network_name']}\n"
+            with add_time_tasks_lock:
+                add_time_tasks[task_id]["status"] = "running"
+
+            # Determine which stations to process
+            to_process = []
+            if not network_name or network_name == "all":
+                to_process = StationManager().stations
+            else:
+                to_process = [StationManager().station_by_name(network_name)]
+
+            for station in to_process:
                 if station["_has_schedule"]:
                     with add_time_tasks_lock:
                         add_time_tasks[task_id]["log"] += f"Adding {amount} to schedule for {station['network_name']}\n"
@@ -88,10 +102,16 @@ async def add_time_to_schedule(amount: str):
             with add_time_tasks_lock:
                 add_time_tasks[task_id]["status"] = "done"
                 add_time_tasks[task_id]["log"] += "Add time to schedule complete.\n"
+                add_time_tasks[task_id]["log"] += "Reloading data and state.\n"
+                command_queue = request.app.state.player_command_queue
+                if command_queue:
+                    command_queue.put({"command": "reload_data"})
+                else:
+                    LiquidManager().reload_schedules()
         except Exception as e:
             with add_time_tasks_lock:
                 add_time_tasks[task_id]["status"] = "error"
-                add_time_tasks[task_id]["log"] += f"Error: {e}\n"
+                add_time_tasks[task_id]["log"] += f"Error: {e}\n\nDetailed Error Message:\n{traceback.format_exc()}"
 
     thread = threading.Thread(target=add_time_worker, daemon=True)
     thread.start()
@@ -106,7 +126,7 @@ async def add_time_to_schedule_status(task_id: str):
         return {"status": task["status"], "log": task["log"]}
 
 @router.post("/schedule/reset/{network_name}")
-async def rebuild_schedule(network_name: str):
+async def rebuild_schedule(network_name: str, request: Request):
     task_id = str(uuid.uuid4())
     with rebuild_tasks_lock:
         rebuild_tasks[task_id] = {"status": "starting", "log": ""}
@@ -132,10 +152,16 @@ async def rebuild_schedule(network_name: str):
             with rebuild_tasks_lock:
                 rebuild_tasks[task_id]["status"] = "done"
                 rebuild_tasks[task_id]["log"] += "Schedule rebuild complete.\n"
+                rebuild_tasks[task_id]["log"] += "Reloading data and state.\n"
+                command_queue = request.app.state.player_command_queue
+                if command_queue:
+                    command_queue.put({"command": "reload_data"})
+                else:
+                    LiquidManager().reload_schedules()
         except Exception as e:
             with rebuild_tasks_lock:
                 rebuild_tasks[task_id]["status"] = "error"
-                rebuild_tasks[task_id]["log"] += f"Error: {e}\n"
+                rebuild_tasks[task_id]["log"] += f"Error: {e}\n\nDetailed Error Message:\n{traceback.format_exc()}"
 
     thread = threading.Thread(target=rebuild_schedule_worker, daemon=True)
     thread.start()
